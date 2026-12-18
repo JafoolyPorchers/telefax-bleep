@@ -1,8 +1,7 @@
 #pragma once
 #include "PluginProcessor.h"
 
-// Reason Matrix-style grid: click a square to set that step's note,
-// click a lit square to switch the step off, bottom row ties steps together.
+// Matrix-style grid (unchanged behaviour from v0.3: notes, TIE row, ACC row)
 class SeqGrid : public juce::Component, private juce::Timer
 {
 public:
@@ -13,10 +12,9 @@ public:
 
 private:
     TelefaxBleepProcessor& proc;
-    int lastShownStep = -2;
-    int dragMode = 0;      // 1 = paint notes, 2 = erase, 3 = tie on, 4 = tie off
-    int lastDragCol = -1;
-    static constexpr int labelW = 36, headerH = 16, tieH = 18;
+    int lastShownStep = -2, lastShownBank = -1, lastShownLen = -1;
+    int dragMode = 0, lastDragCol = -1;
+    static constexpr int labelW = 40, headerH = 16, rowH = 16;
     juce::Rectangle<float> cellArea() const;
     float cellW() const;
     float cellH() const;
@@ -24,7 +22,20 @@ private:
     void timerCallback() override;
 };
 
-class TelefaxBleepEditor : public juce::AudioProcessorEditor
+// small live scope for the four LFOs
+class LfoScope : public juce::Component, private juce::Timer
+{
+public:
+    explicit LfoScope (TelefaxBleepProcessor& p) : proc (p) { startTimerHz (30); }
+    void paint (juce::Graphics&) override;
+private:
+    TelefaxBleepProcessor& proc;
+    std::array<std::array<float, 120>, 4> hist {};
+    int pos = 0;
+    void timerCallback() override;
+};
+
+class TelefaxBleepEditor : public juce::AudioProcessorEditor, private juce::Timer
 {
 public:
     explicit TelefaxBleepEditor (TelefaxBleepProcessor&);
@@ -38,14 +49,34 @@ private:
     using ButtonAttachment = juce::AudioProcessorValueTreeState::ButtonAttachment;
     using ComboAttachment  = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
 
-    struct Knob { juce::Slider slider; juce::Label label; std::unique_ptr<SliderAttachment> att; };
-    std::vector<std::unique_ptr<Knob>> knobs;
-    juce::ComboBox waveBox, resBox, octBox;
-    std::unique_ptr<ComboAttachment> waveAtt, resAtt, octAtt;
-    juce::ToggleButton arpButton { "ARP" }, seqButton { "SEQ" };
-    std::unique_ptr<ButtonAttachment> arpAtt, seqAtt;
-    juce::TextButton clearButton { "CLEAR" }, randomButton { "RANDOM" };
+    // one control cell: a knob, a dropdown or a switch, with its label
+    struct Cell
+    {
+        juce::String id;
+        juce::Label label;
+        std::unique_ptr<juce::Slider> slider;     std::unique_ptr<SliderAttachment> sAtt;
+        std::unique_ptr<juce::ComboBox> box;      std::unique_ptr<ComboAttachment>  cAtt;
+        std::unique_ptr<juce::ToggleButton> tog;  std::unique_ptr<ButtonAttachment> bAtt;
+        juce::Component* comp() { return slider ? (juce::Component*) slider.get() : box ? (juce::Component*) box.get() : (juce::Component*) tog.get(); }
+    };
+    struct Section { juce::String title; juce::Colour colour; std::vector<Cell*> cells; juce::Rectangle<int> titleArea; };
+    struct Page { juce::String name; std::vector<Section> sections; bool showGrid = false, showScope = false; };
+
+    std::vector<std::unique_ptr<Cell>> cells;
+    std::vector<Page> pages;
+    int currentPage = 0;
+    std::vector<std::unique_ptr<juce::TextButton>> pageButtons;
+    std::vector<std::unique_ptr<juce::TextButton>> actions;
+    juce::TextButton bankButtons[TelefaxBleepProcessor::numBanks];
+    juce::ComboBox presetBox;
     SeqGrid grid;
+    LfoScope scope;
+    int controlCount = 0;
+
+    Cell* makeCell (const juce::String& id, const juce::String& label, juce::Colour c);
+    void addSection (Page& p, const juce::String& title, juce::Colour c, std::initializer_list<std::pair<juce::String, juce::String>> ids);
+    void showPage (int index);
+    void timerCallback() override;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TelefaxBleepEditor)
 };
