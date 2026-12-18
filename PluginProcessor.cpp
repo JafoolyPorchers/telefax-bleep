@@ -5,6 +5,30 @@ TelefaxBleepProcessor::TelefaxBleepProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "PARAMS", createLayout())
 {
+    demoPattern();
+}
+
+void TelefaxBleepProcessor::clearPattern()
+{
+    for (int s = 0; s < maxSteps; ++s) { stepNote[s].store (12); stepGate[s].store (false); stepTie[s].store (false); }
+}
+
+void TelefaxBleepProcessor::demoPattern()
+{
+    const int notes[maxSteps] = { 0, 12, 7, 12, 3, 12, 7, 15, 0, 12, 7, 12, 5, 10, 7, 19 };
+    for (int s = 0; s < maxSteps; ++s) { stepNote[s].store (notes[s]); stepGate[s].store (true); stepTie[s].store (false); }
+}
+
+void TelefaxBleepProcessor::randomPattern()
+{
+    const int scale[] = { 0, 3, 5, 7, 10, 12, 15, 17, 19, 22, 24 };
+    auto& r = juce::Random::getSystemRandom();
+    for (int s = 0; s < maxSteps; ++s)
+    {
+        stepNote[s].store (scale[r.nextInt (11)]);
+        stepGate[s].store (s == 0 || r.nextFloat() < 0.7f);
+        stepTie[s].store (r.nextFloat() < 0.12f);
+    }
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout TelefaxBleepProcessor::createLayout()
@@ -20,6 +44,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout TelefaxBleepProcessor::creat
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "arp", 1 }, "Arp", false));
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "arpRate", 1 }, "Arp Speed (Hz)", NormalisableRange<float> (2.0f, 40.0f), 16.0f));
     l.add (std::make_unique<AudioParameterInt> (ParameterID { "octaves", 1 }, "Arp Octaves", 1, 3, 1));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "seq", 1 }, "Sequencer", true));
+    l.add (std::make_unique<AudioParameterInt> (ParameterID { "seqSteps", 1 }, "Steps", 1, 16, 16));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "seqRes", 1 }, "Step Length", StringArray { "1/4", "1/8", "1/16", "1/32" }, 2));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "seqGate", 1 }, "Gate Length", NormalisableRange<float> (0.05f, 1.0f), 0.5f));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "seqOct", 1 }, "Octave", StringArray { "Oct 1", "Oct 2", "Oct 3", "Oct 4", "Oct 5" }, 1));
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "volume", 1 }, "Volume", NormalisableRange<float> (0.0f, 1.0f), 0.6f));
     return l;
 }
@@ -31,6 +60,10 @@ void TelefaxBleepProcessor::prepareToPlay (double sampleRate, int)
     heldNotes.clear();
     arpNote = -1;
     arpSamplesLeft = 0.0;
+    lastStepIdx = -1;
+    seqNote = -1;
+    seqGateOpen = false;
+    currentStep.store (-1);
 }
 
 bool TelefaxBleepProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -103,6 +136,28 @@ void TelefaxBleepProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     const double arpStep    = sr / arpRate;
     const float levels      = std::pow (2.0f, (float) bits - 1.0f);
 
+    // sequencer setup: follow the host's tempo and transport
+    const bool seqOn      = apvts.getRawParameterValue ("seq")->load() > 0.5f;
+    const int seqLen      = juce::jlimit (1, maxSteps, (int) apvts.getRawParameterValue ("seqSteps")->load());
+    const int resIdx      = juce::jlimit (0, 3, (int) apvts.getRawParameterValue ("seqRes")->load());
+    const float gateLen   = apvts.getRawParameterValue ("seqGate")->load();
+    const int baseNote    = 36 + 12 * (int) apvts.getRawParameterValue ("seqOct")->load();
+    const double stepsPerBeatTable[] = { 1.0, 2.0, 4.0, 8.0 };
+    const double stepsPerBeat = stepsPerBeatTable[resIdx];
+
+    double bpm = 120.0, ppqStart = internalPpq;
+    bool hasHost = false, playing = false;
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition())
+        {
+            hasHost = true;
+            if (auto b = pos->getBpm()) bpm = *b;
+            playing = pos->getIsPlaying();
+            if (auto p = pos->getPpqPosition()) ppqStart = *p;
+        }
+    const bool runSeq = seqOn && (playing || ! hasHost);
+    const double ppqPerSample = bpm / (60.0 * sr);
+
     auto* left  = buffer.getWritePointer (0);
     auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : nullptr;
 
@@ -135,6 +190,54 @@ void TelefaxBleepProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
                 for (auto& v : voices) v.gate = false;
             }
             ++it;
+        }
+
+        if (runSeq)
+        {
+            const double stepPos = (ppqStart + i * ppqPerSample) * stepsPerBeat;
+            if (stepPos >= 0.0)
+            {
+                const long long idx = (long long) std::floor (stepPos);
+                const double frac = stepPos - (double) idx;
+                const int step = (int) (idx % seqLen);
+                if (idx != lastStepIdx)
+                {
+                    const int prev = lastStepIdx >= 0 ? (int) (lastStepIdx % seqLen) : -1;
+                    const bool tied = prev >= 0 && stepTie[prev].load() && seqNote >= 0;
+                    lastStepIdx = idx;
+                    currentStep.store (step);
+                    if (stepGate[step].load())
+                    {
+                        const int n = juce::jlimit (0, 127, baseNote + stepNote[step].load());
+                        if (! (tied && n == seqNote))
+                        {
+                            if (seqNote >= 0) noteOff (seqNote);
+                            seqNote = n;
+                            noteOn (n, 0.8f);
+                        }
+                        seqGateOpen = true;
+                    }
+                    else
+                    {
+                        if (seqNote >= 0) { noteOff (seqNote); seqNote = -1; }
+                        seqGateOpen = false;
+                    }
+                }
+                if (seqGateOpen && ! stepTie[step].load() && frac >= gateLen && seqNote >= 0)
+                {
+                    noteOff (seqNote);
+                    seqNote = -1;
+                    seqGateOpen = false;
+                }
+            }
+        }
+        else if (seqNote >= 0 || lastStepIdx >= 0)
+        {
+            if (seqNote >= 0) noteOff (seqNote);
+            seqNote = -1;
+            seqGateOpen = false;
+            lastStepIdx = -1;
+            currentStep.store (-1);
         }
 
         if (arpOn)
@@ -178,11 +281,17 @@ void TelefaxBleepProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         if (right != nullptr) right[i] = s;
     }
     juce::ignoreUnused (holdR);
+    if (! hasHost) internalPpq += buffer.getNumSamples() * ppqPerSample;
 }
 
 void TelefaxBleepProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    if (auto xml = apvts.copyState().createXml())
+    auto state = apvts.copyState();
+    juce::String pat;
+    for (int s = 0; s < maxSteps; ++s)
+        pat << stepNote[s].load() << "," << (stepGate[s].load() ? 1 : 0) << "," << (stepTie[s].load() ? 1 : 0) << ";";
+    state.setProperty ("pattern", pat, nullptr);
+    if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
 }
 
@@ -190,7 +299,22 @@ void TelefaxBleepProcessor::setStateInformation (const void* data, int sizeInByt
 {
     if (auto xml = getXmlFromBinary (data, sizeInBytes))
         if (xml->hasTagName (apvts.state.getType()))
+        {
             apvts.replaceState (juce::ValueTree::fromXml (*xml));
+            const auto pat = apvts.state.getProperty ("pattern").toString();
+            if (pat.isNotEmpty())
+            {
+                auto steps = juce::StringArray::fromTokens (pat, ";", "");
+                for (int s = 0; s < maxSteps && s < steps.size(); ++s)
+                {
+                    auto f = juce::StringArray::fromTokens (steps[s], ",", "");
+                    if (f.size() < 3) continue;
+                    stepNote[s].store (juce::jlimit (0, gridNotes - 1, f[0].getIntValue()));
+                    stepGate[s].store (f[1].getIntValue() != 0);
+                    stepTie[s].store (f[2].getIntValue() != 0);
+                }
+            }
+        }
 }
 
 juce::AudioProcessorEditor* TelefaxBleepProcessor::createEditor()

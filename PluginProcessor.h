@@ -31,6 +31,17 @@ public:
     void setStateInformation (const void* data, int sizeInBytes) override;
 
     juce::AudioProcessorValueTreeState apvts;
+
+    // Matrix-style step sequencer pattern (shared with the editor)
+    static constexpr int maxSteps = 16;
+    static constexpr int gridNotes = 25; // two octaves, C to C
+    std::atomic<int>  stepNote[maxSteps];
+    std::atomic<bool> stepGate[maxSteps];
+    std::atomic<bool> stepTie[maxSteps];
+    std::atomic<int>  currentStep { -1 };
+    void clearPattern();
+    void randomPattern();
+    void demoPattern();
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
 private:
@@ -59,6 +70,12 @@ private:
     double crushCounter = 0.0;
 
     double sr = 44100.0;
+
+    // sequencer playback
+    double internalPpq = 0.0;
+    long long lastStepIdx = -1;
+    int seqNote = -1;
+    bool seqGateOpen = false;
 
     void noteOn (int note, float vel);
     void noteOff (int note);
