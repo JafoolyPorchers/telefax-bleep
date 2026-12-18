@@ -1,5 +1,7 @@
 name: Build VST3
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   windows:
     runs-on: windows-latest
@@ -13,3 +15,12 @@ jobs:
         with:
           name: TelefaxBleep-VST3-Windows
           path: build/TelefaxBleep_artefacts/Release/VST3/
+      - name: Zip plugin
+        run: Compress-Archive -Path "build/TelefaxBleep_artefacts/Release/VST3/*" -DestinationPath TelefaxBleep-VST3-Windows.zip
+      - name: Publish download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Telefax Bleep (latest build)
+          files: TelefaxBleep-VST3-Windows.zip
+          make_latest: true
